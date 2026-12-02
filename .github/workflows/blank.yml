@@ -1,0 +1,121 @@
+name: Split video into 3-minute parts
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_file:
+        description: "Nama file video di folder input (contoh: video.mp4). Kosongkan untuk memilih otomatis jika hanya ada satu video."
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      INPUT_DIR: input
+      OUTPUT_DIR: output
+      SEGMENT_SECONDS: "180"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install FFmpeg and ZIP
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg zip
+          ffmpeg -version | head -n 2
+
+      - name: Select input video
+        id: select
+        shell: bash
+        env:
+          REQUESTED_FILE: ${{ inputs.video_file }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$INPUT_DIR" "$OUTPUT_DIR"
+
+          if [[ -n "$REQUESTED_FILE" ]]; then
+            # Hanya izinkan nama file, bukan path arbitrer.
+            if [[ "$REQUESTED_FILE" == */* || "$REQUESTED_FILE" == *".."* ]]; then
+              echo "::error::Masukkan nama file saja, bukan path."
+              exit 1
+            fi
+            VIDEO="$INPUT_DIR/$REQUESTED_FILE"
+            if [[ ! -f "$VIDEO" ]]; then
+              echo "::error::File tidak ditemukan: $VIDEO"
+              exit 1
+            fi
+          else
+            mapfile -t VIDEOS < <(find "$INPUT_DIR" -maxdepth 1 -type f \( \
+              -iname '*.mp4' -o -iname '*.mkv' -o -iname '*.mov' -o \
+              -iname '*.avi' -o -iname '*.webm' -o -iname '*.m4v' \
+            \) | sort)
+
+            if [[ "${#VIDEOS[@]}" -ne 1 ]]; then
+              echo "::error::Ditemukan ${#VIDEOS[@]} video. Upload satu video ke input/ atau isi input video_file saat menjalankan workflow."
+              printf '%s\n' "${VIDEOS[@]}"
+              exit 1
+            fi
+            VIDEO="${VIDEOS[0]}"
+          fi
+
+          echo "video=$VIDEO" >> "$GITHUB_OUTPUT"
+          echo "Video input: $VIDEO"
+          ffprobe -v error -show_entries format=duration,size -of default=noprint_wrappers=1 "$VIDEO"
+
+      - name: Split video without re-encoding
+        env:
+          VIDEO: ${{ steps.select.outputs.video }}
+        run: |
+          set -euo pipefail
+          rm -f "$OUTPUT_DIR"/part_*.mp4
+
+          # Segment muxer memulai potongan pada keyframe terdekat.
+          ffmpeg -hide_banner -y -i "$VIDEO" \
+            -map 0 -c copy \
+            -f segment \
+            -segment_time "$SEGMENT_SECONDS" \
+            -reset_timestamps 1 \
+            -segment_start_number 1 \
+            -segment_format mp4 \
+            "$OUTPUT_DIR/part_%d.mp4"
+
+          COUNT=$(find "$OUTPUT_DIR" -maxdepth 1 -type f -name 'part_*.mp4' | wc -l)
+          if [[ "$COUNT" -lt 1 ]]; then
+            echo "::error::Tidak ada part yang berhasil dibuat."
+            exit 1
+          fi
+
+          echo "Berhasil membuat $COUNT bagian."
+          for f in "$OUTPUT_DIR"/part_*.mp4; do
+            echo "$(basename "$f") — $(du -h "$f" | cut -f1)"
+          done
+
+      - name: Create one ZIP archive
+        run: |
+          set -euo pipefail
+          cd "$OUTPUT_DIR"
+          zip -9 -q ../video-parts.zip part_*.mp4
+          cd ..
+          ls -lh video-parts.zip
+          unzip -l video-parts.zip
+
+      - name: Upload single ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-parts-zip
+          path: video-parts.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          
